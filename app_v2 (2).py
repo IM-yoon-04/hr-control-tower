@@ -31,7 +31,7 @@ def synthetic_source(updated=False):
     for j,(kind,n) in enumerate(zip(TYPES,counts)):
         for i in range(n):
             k=len(rows)+1
-            rows.append(dict(id=f"D{k:03d}", kind=kind, grade=GRADES[min(i//10,4)] if j==0 else "별도 직급체계", hire=date(2018+k%8,1+k%12,1), exit=None, age=24+k%35, hours=40, business=(["사업 A","사업 B","사업 C"][i%3] if j==2 else "—")))
+            rows.append(dict(id=f"D{k:03d}", kind=kind, grade=GRADES[min(i//10,4)] if j==0 else "별도 직급체계", hire=date(2018+k%8,1+k%12,1), exit=None, age={4:58,5:57}.get(k,24+k%35), hours=40, business=(["사업 A","사업 B","사업 C"][i%3] if j==2 else "—")))
     if updated:
         rows[2]["exit"]=date(2026,11,25)
         rows.append(dict(id="D118",kind="정규직",grade="5급",hire=date(2026,11,18),exit=None,age=28,hours=40,business="—"))
@@ -119,7 +119,7 @@ def nav(name,icon):
         st.session_state.page=name; st.rerun()
 with st.sidebar:
     st.title("HR Control Tower");st.caption("Workforce Management");st.divider();st.caption("WORKFORCE")
-    for n,i in [("종합현황","dashboard"),("인사관리","badge"),("인사일정","calendar_month"),("사업별 인력","account_tree")]:nav(n,f":material/{i}:")
+    for n,i in [("종합현황","dashboard"),("인사관리","badge"),("인사일정","calendar_month"),("사업별 인력","account_tree"),("임금피크제 관리","person")]:nav(n,f":material/{i}:")
     st.divider();st.caption("MANAGEMENT")
     for n,i in [("급여관리","account_balance_wallet"),("경영평가 계량지표 관리","monitoring"),("AI 분석","auto_awesome")]:nav(n,f":material/{i}:")
     st.divider();st.caption("SETTINGS")
@@ -182,6 +182,150 @@ def history_table(h):
         d=snapshot(rows,h,e["start"],forecast=True); match=d[d.id==e["id"]]; grade=match.iloc[0]["grade"] if not match.empty else staff.loc[e["id"],"grade"]
         result.append(dict(월=e["start"].month,적용일=e["start"],직원코드=e["id"],직급=grade,변동구분=e["kind"],변경직급=e["grade"],종료일=e["end"],주당시간=e["hours"],상태=e["state"]))
     return pd.DataFrame(result).sort_values("적용일")
+
+def wage_peak_plan(staff_rows, event_history, ref, retirement_age, years, separate_from, first_rate, later_rate):
+    """Fictional cohort model. Registered starts override the age-based assumption."""
+    staff=snapshot(staff_rows,event_history,ref)
+    staff=staff[staff.kind=="정규직"]
+    records=[]
+    for _,r in staff.iterrows():
+        emp=r['id']
+        registered=sorted([e for e in event_history if e['id']==emp and e['kind']=="임금피크제" and (e['end'] is None or e['end']>=ref)],key=lambda e:(e['start'],e['state']!="확정"))
+        ongoing=[e for e in registered if active(e,ref,event_history)]
+        chosen=ongoing[0] if ongoing else next((e for e in registered if e['start']>ref or e['state']=="예정"),None)
+        birth_year=REF.year-int(r['age'])  # synthetic year-age; no personal birth date
+        retire_year=birth_year+retirement_age
+        if chosen:
+            entry=chosen['start']
+            status="확정 발령" if chosen['state']=="확정" else "등록 예정"
+            # Retirement and separate-quota dates are assumptions, even for registered starts.
+            retire_year=entry.year+years-1
+        else:
+            entry=date(retire_year-years+1,1,1)
+            status="모형 예측" if entry>ref else "미등록 후보"
+        retire=date(retire_year,12,31)
+        separate=date(entry.year+separate_from-1,1,1) if separate_from<=years else None
+        if separate and separate<entry:separate=entry
+        exits=[e['start'] for e in event_history if e['id']==emp and e['kind'] in ["퇴직","계약종료"] and e['start']>ref]
+        if r['exit'] and r['exit']>ref:exits.append(r['exit'])
+        early_exit=min(exits) if exits else None
+        if early_exit and early_exit<=entry and not ongoing:continue
+        if retire<ref and not ongoing:continue
+        if early_exit and separate and early_exit<=separate:separate=None
+        if early_exit and early_exit<=retire:retire=None
+        elapsed=ref.year-entry.year+1 if ongoing else None
+        active_year=elapsed if elapsed and elapsed<=years else None
+        rate=(first_rate if active_year==1 else later_rate) if active_year else None
+        quota="별도정원(가정)" if active_year and active_year>=separate_from else "일반정원(가정)" if active_year else "미확정"
+        records.append(dict(직원코드=emp,직급=r['grade'],가상연령=int(r['age']),진입일=entry,진입구분=status,현재적용=bool(ongoing),적용연차=elapsed,별도정원전환일=separate,정년퇴직예상일=retire,기타퇴직예정일=early_exit,정원구분=quota,가상감액률=rate))
+    return pd.DataFrame(records,columns=['직원코드','직급','가상연령','진입일','진입구분','현재적용','적용연차','별도정원전환일','정년퇴직예상일','기타퇴직예정일','정원구분','가상감액률'])
+
+
+def wage_peak_forecast(plan, start_year, count=5):
+    def tally(col,y):
+        return sum(pd.notna(v) and v.year==y for v in plan[col])
+    return pd.DataFrame([dict(연도=y,신규진입=tally('진입일',y),별도정원전환=tally('별도정원전환일',y),정년퇴직=tally('정년퇴직예상일',y)) for y in range(start_year,start_year+count)])
+
+
+def wage_peak_page():
+    st.title("임금피크제 관리")
+    st.caption("Wage Peak & Retirement Planning · 정규직 기준 · 가상 인력 전망")
+    with st.expander("시뮬레이션 기준 설정 (기관 규정 아님)",expanded=False):
+        a,b,c=st.columns(3)
+        retirement=a.number_input("정년 연령(가상 연 나이)",min_value=55,max_value=70,value=60,step=1,key="wp_retirement")
+        duration=b.number_input("적용 기간(년)",min_value=1,max_value=5,value=3,step=1,key="wp_duration")
+        separate=c.number_input("별도정원 전환 연차 (6=전환 없음)",min_value=1,max_value=6,value=2,step=1,key="wp_separate")
+        a,b=st.columns(2)
+        first=a.number_input("1년차 임금 감액률(%)",min_value=0.0,max_value=100.0,value=10.0,step=1.0,key="wp_rate1")
+        later=b.number_input("2년차 이후 임금 감액률(%)",min_value=0.0,max_value=100.0,value=20.0,step=1.0,key="wp_rate2")
+        st.caption("미등록자는 연 나이 역산으로 진입연도 추정, 진입일은 1월 1일, 정년퇴직일은 해당 연도 12월 31일로 가정합니다. 등록된 진입일은 우선 적용합니다. 실제 정년일·감액률·별도정원 여부는 확인되지 않았습니다.")
+    plan=wage_peak_plan(rows,history,REF,retirement,duration,separate,first,later)
+    applied=plan[plan.현재적용]
+    forecast=wage_peak_forecast(plan,REF.year+1)
+    nxt=forecast.iloc[0]
+    cards=[("현재 확정 적용자",len(applied)),("현재 별도정원(가정)",int((applied.정원구분=="별도정원(가정)").sum())),(f"{REF.year+1}년 진입 예상",int(nxt.신규진입)),(f"{REF.year+1}년 정년퇴직 예상",int(nxt.정년퇴직))]
+    for c,(label,value) in zip(st.columns(4),cards):c.metric(label,f"{value}명")
+    with st.container(border=True):
+        st.subheader("향후 5개년 진입 · 별도정원 전환 · 정년퇴직 전망")
+        fig=go.Figure()
+        for k,color in [("신규진입",BLUE),("별도정원전환",PURPLE),("정년퇴직",PINK)]:
+            fig.add_bar(x=forecast.연도.astype(str),y=forecast[k],name=k,marker_color=color,text=forecast[k],textposition="outside",cliponaxis=False,hovertemplate="%{x}년 %{y}명<extra>"+k+"</extra>")
+        fig.update_layout(barmode="group",height=365,margin=dict(l=12,r=12,t=30,b=35),legend=dict(orientation="h",y=-.17),yaxis=dict(title="인원(명)",rangemode="tozero",dtick=1),paper_bgcolor="white",plot_bgcolor="white")
+        st.plotly_chart(fig,use_container_width=True,key="wp_forecast_chart")
+        st.dataframe(forecast,hide_index=True,use_container_width=True)
+        st.caption("등록된 예정 발령 및 가상 연령 기반의 추정입니다. 알려진 조기퇴직 예정일 이후의 모형 전환·정년퇴직은 집계하지 않습니다. 신규 채용 등 미등록 미래 변동은 반영하지 않습니다.")
+    t1,t2,t3=st.tabs(["현재 적용자", "향후 진입 및 정년퇴직", "연차별 운영기준(가정)"])
+    fields=["직원코드","직급","진입일","진입구분","적용연차","정원구분","가상감액률","별도정원전환일","정년퇴직예상일"]
+    with t1:
+        st.caption("현재 확정 임금피크제 발령이 유효한 가상 재직자만 표시합니다.")
+        st.dataframe(applied[fields],hide_index=True,use_container_width=True)
+    with t2:
+        years=list(range(REF.year+1,REF.year+6))
+        selected=st.selectbox("전망 연도",years,key="wp_select_year")
+        def match_year(v):return pd.notna(v) and v.year==selected
+        focus=plan[plan.진입일.map(match_year)|plan.별도정원전환일.map(match_year)|plan.정년퇴직예상일.map(match_year)]
+        st.dataframe(focus[["직원코드","직급","가상연령","진입구분","진입일","별도정원전환일","정년퇴직예상일"]].sort_values("진입일"),hide_index=True,use_container_width=True)
+        if focus.empty:st.caption("선택 연도에 해당하는 가상 대상자가 없습니다.")
+        missing=plan[plan.진입구분=="미등록 후보"]
+        if not missing.empty:
+            with st.expander("기준일 현재 미등록 추정 후보"):
+                st.dataframe(missing[["직원코드","직급","진입일","정년퇴직예상일"]],hide_index=True,use_container_width=True)
+    with t3:
+        st.dataframe(pd.DataFrame([dict(적용연차=f"{i}년차",가상감액률=f"{first if i==1 else later:.1f}%",정원구분="별도정원(가정)" if i>=separate else "일반정원(가정)") for i in range(1,duration+1)]),hide_index=True,use_container_width=True)
+        st.info("임금 감액률과 현원(FTE) 산정은 별개입니다. 감액률을 현원에 곱하지 않으며, 실제 경영평가 또는 급여를 변경하지 않습니다.")
+    st.caption("인사관리에서 등록한 임금피크제 발령은 이 화면과 기존 인사일정에서 조회됩니다. 모형이 예측한 진입·전환·정년퇴직일은 확정 발령으로 저장되지 않습니다. 공개판 전용 가상 기준이며 실제 규정이 아닙니다.")
+
+
+# All amounts below are fabricated, in millions of KRW (백만원).
+PREV_PAY=[195,196,198,195,199,200,201,202,201,203,205,205]
+CURR_PAY=[198,201,202,203,201,204,204,205,206,207,208]
+
+def labor_forecast(previous, accumulated, december, adjustment_previous, adjustment_current, target):
+    base=sum(previous)+adjustment_previous
+    final=sum(accumulated)+december+adjustment_current
+    if base<=0:raise ValueError("전년도 비교 기준액이 0보다 커야 합니다.")
+    if final<0:raise ValueError("당해연도 전망 기준액이 음수입니다.")
+    limit=base*(1+target/100)
+    return dict(base=base,final=final,rate=(final/base-1)*100,limit=limit,headroom=limit-final,dec_limit=limit-sum(accumulated)-adjustment_current)
+
+
+def labor_cost_panel():
+    with st.container(border=True):
+        st.subheader("총인건비 인상률 전망")
+        st.caption("2026년 연말 시나리오 · 단위: 백만원 · 급여액 및 목표율은 모두 가상 값")
+        a,b=st.columns(2)
+        target=a.number_input("가상 목표 인상률(%)",min_value=0.0,max_value=20.0,value=3.0,step=.1,key="labor_target")
+        december=b.number_input("12월 예상 인건비(백만원)",min_value=0.0,max_value=5000.0,value=209.0,step=1.0,key="labor_dec")
+        with st.expander("비교 기준 조정액 및 전망 범위 설정"):
+            a,b,c=st.columns(3)
+            adj_prev=a.number_input("전년도 조정 순액(백만원)",min_value=-2000.0,max_value=2000.0,value=0.0,step=1.0,key="labor_adj_prev")
+            adj_curr=b.number_input("당해연도 조정 순액(백만원)",min_value=-2000.0,max_value=2000.0,value=0.0,step=1.0,key="labor_adj_curr")
+            variation=c.number_input("12월 전망 변동폭(±%)",min_value=0.0,max_value=50.0,value=5.0,step=1.0,key="labor_variation")
+            st.caption("조정 순액은 비교 기준에 가산 또는 차감할 가상 순액입니다. 실제 항목별 제외·조정, 위반 이력 등에 따른 공식 산식은 아직 적용하지 않았습니다.")
+        try:r=labor_forecast(PREV_PAY,CURR_PAY,december,adj_prev,adj_curr,target)
+        except ValueError as e:st.error(str(e));return
+        a,b,c,d=st.columns(4)
+        a.metric("전년도 비교 기준액",fmt(r['base']))
+        b.metric("연간 조정 전망액",fmt(r['final']))
+        c.metric("인상률 전망",fmt(r['rate'])+"%",delta=f"목표 대비 {fmt(r['rate']-target)}%p",delta_color="off")
+        d.metric("목표 대비 여유액",fmt(r['headroom']),delta="가상 목표 이내" if r['headroom']>=0 else "가상 목표 초과",delta_color="off")
+        st.caption(f"1~11월 가상 누적 {fmt(sum(CURR_PAY))}백만원 · 12월 예상 {fmt(december)}백만원 · 목표 충족 시 12월 최대 {fmt(r['dec_limit'])}백만원 (음수면 잔여 지출 없이도 초과)")
+        months=[f"{m}월" for m in range(1,13)]
+        fig=go.Figure()
+        fig.add_bar(x=months,y=PREV_PAY,name="전년도 가상 인건비",marker_color=BLUE,hovertemplate="%{y:,.2f}백만원<extra></extra>")
+        fig.add_bar(x=months,y=CURR_PAY+[december],name="당해연도 가상 인건비·전망",marker_color=[PINK]*11+[GOLD],hovertemplate="%{y:,.2f}백만원<extra></extra>")
+        fig.update_layout(barmode="group",height=320,yaxis_title="백만원",margin=dict(l=10,r=10,t=12,b=35),legend=dict(orientation="h",y=-.2),paper_bgcolor="white",plot_bgcolor="white")
+        st.plotly_chart(fig,use_container_width=True,key="labor_monthly_chart")
+        st.caption("금색 12월은 예측값입니다. 월별 막대는 조정 전 가상 비교용 금액입니다.")
+        st.markdown("**연말 시나리오 비교**")
+        cases=[]
+        for label,amount in [("낮은 지출",december*(1-variation/100)),("기준 전망",december),("높은 지출",december*(1+variation/100))]:
+            try:x=labor_forecast(PREV_PAY,CURR_PAY,amount,adj_prev,adj_curr,target)
+            except ValueError:continue
+            cases.append(dict(시나리오=label,**{"12월 예상(백만원)":fmt(amount),"연간 전망(백만원)":fmt(x['final']),"인상률 전망":fmt(x['rate'])+"%","목표 대비 여유(백만원)":fmt(x['headroom']),"목표 기준":"이내" if x['headroom']>=0 else "초과"}))
+        st.dataframe(pd.DataFrame(cases),hide_index=True,use_container_width=True)
+        st.caption("시연 산식: 비교 기준액 = 전년도 가상 합계 + 전년도 조정 순액; 연간 전망액 = 1~11월 가상 누적 + 12월 전망 + 당해연도 조정 순액; 인상률 = (연간 전망액 ÷ 비교 기준액 − 1) × 100. 실제 2026년 경영평가 산정 및 ERP·급여·임금피크제 산식 자동 연결은 미구현입니다.")
+
 
 if page=="종합현황":
     a,b=st.columns([3,2]);a.title("인력 종합현황");a.caption("Workforce Overview · 2026")
@@ -384,6 +528,7 @@ elif page=="경영평가 계량지표 관리":
     if g!="전체":t=t[t.직급==g]
     if k!="전체":t=t[t.변동구분==k]
     st.dataframe(t,hide_index=True,use_container_width=True)
+    labor_cost_panel()
     a,b=st.tabs(["3-2 평균인원 참고", "3-3 누적차 참고"])
     with a:
         st.caption("가상 월말 현원 예시 · 2025 교육자료의 연간 평균은 소수 둘째 자리에서 반올림(첫째 자리까지). 2026 적용기준 미확정.")
@@ -400,8 +545,10 @@ elif page=="경영평가 계량지표 관리":
 
 elif page=="사업별 인력":
     st.title(page); quotas={"사업 A":18,"사업 B":12,"사업 C":10}; t=current[current.kind=="기간제"].business.value_counts();st.dataframe(pd.DataFrame([{"사업":k,"가상 예산정원":v,"현원":int(t.get(k,0)),"차이":v-int(t.get(k,0))} for k,v in quotas.items()]),hide_index=True,use_container_width=True)
+elif page=="임금피크제 관리":
+    wage_peak_page()
 elif page=="급여관리":
-    st.title(page);st.info("급여대장과 총인건비 산식은 후속 개발 범위입니다. 실제 급여 자료를 사용하지 않습니다.")
+    st.title(page);st.info("가상 총인건비 전망은 경영평가 계량지표 관리 메뉴에서 확인할 수 있습니다. 실제 급여대장 및 공식 산식 연계는 후속 개발 범위입니다.")
 elif page=="AI 분석":
     st.title(page);st.info("AI 분석 및 보고서 자동화는 후속 개발 범위입니다. 이 공개판은 AI 또는 ERP 서버에 접속하지 않습니다.")
 elif page=="데이터 관리":
