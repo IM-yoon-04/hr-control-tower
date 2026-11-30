@@ -1,0 +1,377 @@
+"""HR Control Tower 2.0 | fully synthetic public demonstration."""
+import calendar
+from datetime import date, timedelta, datetime
+from decimal import Decimal, ROUND_HALF_UP
+from html import escape
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+st.set_page_config(page_title="HR Control Tower 2.0", layout="wide", initial_sidebar_state="expanded")
+BLUE, PINK, PURPLE, GREEN, GOLD, NAVY = "#92A8D1", "#F7CAC9", "#B8AED6", "#C5D8CE", "#E5C99E", "#536D9B"
+PALETTE = [BLUE, PINK, PURPLE, GREEN, GOLD]
+TYPES = ["정규직", "무기계약직", "기간제", "전문계약직"]
+QUOTA = dict(zip(TYPES, [50, 32, 40, 4]))  # fictional numbers only
+GRADES = ["1급", "2급", "3급", "4급", "5급"]
+MAT = ["출산전후휴가", "임신기 근로시간 단축", "태아검진시간", "배우자 출산휴가"]
+SHORT = ["육아기 근로시간 단축", "임신기 근로시간 단축"]
+PERIOD = ["육아휴직", "육아기 근로시간 단축", *MAT]
+KINDS = ["승진", "육아휴직", "육아기 근로시간 단축", *MAT, "임금피크제", "복직", "퇴직", "계약종료"]
+REF = date(2026, 11, 30)
+
+def fmt(x):
+    return f"{Decimal(str(x)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,.2f}"
+
+def synthetic_source(updated=False):
+    rows=[]
+    counts=[46,30,38,3]
+    for j,(kind,n) in enumerate(zip(TYPES,counts)):
+        for i in range(n):
+            k=len(rows)+1
+            rows.append(dict(id=f"D{k:03d}", kind=kind, grade=GRADES[min(i//10,4)] if j==0 else "별도 직급체계", hire=date(2018+k%8,1+k%12,1), exit=None, age=24+k%35, hours=40, business=(["사업 A","사업 B","사업 C"][i%3] if j==2 else "—")))
+    if updated:
+        rows[2]["exit"]=date(2026,11,25)
+        rows.append(dict(id="D118",kind="정규직",grade="5급",hire=date(2026,11,18),exit=None,age=28,hours=40,business="—"))
+        rows.append(dict(id="D119",kind="기간제",grade="별도 직급체계",hire=date(2026,11,20),exit=None,age=31,hours=40,business="사업 A"))
+    return rows
+
+def ev(id,kind,start,end=None,grade="",hours=None,state="확정"):
+    return dict(id=id,kind=kind,start=start,end=end,grade=grade,hours=hours,state=state)
+
+def synthetic_events(updated=False):
+    rows=[ev("D001","승진",date(2026,3,1),grade="1급"),ev("D022","승진",date(2026,7,1),grade="2급"),
+          ev("D011","육아휴직",date(2026,2,1),date(2026,12,31)),ev("D012","육아휴직",date(2026,8,1),date(2027,3,31)),
+          ev("D030","육아휴직",date(2026,10,1),date(2027,3,31)),ev("D020","육아기 근로시간 단축",date(2026,4,1),date(2027,1,31),hours=30),
+          ev("D021","육아기 근로시간 단축",date(2026,9,1),date(2027,2,28),hours=35),ev("D047","출산전후휴가",date(2026,11,1),date(2027,1,31)),
+          ev("D048","임신기 근로시간 단축",date(2026,11,15),date(2026,12,15),hours=30),ev("D004","임금피크제",date(2026,1,1)),
+          ev("D005","임금피크제",date(2027,1,1),state="예정"),ev("D031","육아휴직",date(2026,12,5),date(2027,5,31),state="예정"),
+          ev("D092","계약종료",date(2026,12,31),state="예정")]
+    if updated: rows += [ev("D035","육아휴직",date(2026,11,20),date(2027,5,31))]
+    return rows
+
+def validate(rows):
+    ids=[r["id"] for r in rows]
+    if not ids or len(ids)!=len(set(ids)): raise ValueError("사원코드 누락 또는 중복")
+    for r in rows:
+        if not r["id"] or r["kind"] not in TYPES or r["hours"]<=0 or (r["exit"] and r["exit"]<r["hire"]): raise ValueError("명부 필수값 오류")
+
+def active(e,ref,history,forecast=False):
+    if e["state"]!="확정" and not forecast: return False
+    if e["start"]>ref or (e["end"] and e["end"]<ref): return False
+    if e["kind"] in ["육아휴직","출산전후휴가"]:
+        if any(r["id"]==e["id"] and r["kind"]=="복직" and e["start"]<r["start"]<=ref and (r["state"]=="확정" or forecast) for r in history): return False
+    return True
+
+def snapshot(rows,history,ref,forecast=False):
+    out=[]
+    for item in rows:
+        if item["hire"]>ref or (item["exit"] and item["exit"]<=ref): continue
+        r=item.copy()
+        his=sorted([x for x in history if x["id"]==r["id"] and x["start"]<=ref and (x["state"]=="확정" or forecast)],key=lambda x:x["start"])
+        if any(e["kind"]=="퇴직" or (e["kind"]=="계약종료" and e["start"]<ref) for e in his): continue
+        for e in his:
+            if e["kind"]=="승진" and e["grade"]: r["grade"]=e["grade"]
+        ongoing=[e for e in his if active(e,ref,history,forecast)]
+        names={e["kind"] for e in ongoing}
+        r["status"]="육아휴직" if "육아휴직" in names else "출산전후휴가" if "출산전후휴가" in names else "단축근로" if names.intersection(SHORT) else "정상근무"
+        r["fte"]=0.0 if r["status"]=="육아휴직" else min([1.0]+[e["hours"]/r["hours"] for e in ongoing if e["kind"] in SHORT and e["hours"] is not None])
+        r["tenure"]=max(0,(ref-r["hire"]).days/365.2425)
+        out.append(r)
+    return pd.DataFrame(out,columns=["id","kind","grade","hire","exit","age","hours","business","status","fte","tenure"])
+
+def monthly_data(rows,history):
+    result=[]
+    for m in range(1,13):
+        ref=date(2026,m,calendar.monthrange(2026,m)[1]); d=snapshot(rows,history,ref,m==12); d=d[d.kind=="정규직"]
+        q=48 if m<7 else QUOTA["정규직"]
+        n=float(d.fte.sum()); result.append(dict(月=m,정원=q,환산현원=n,단순차=q-n,구분="예정" if m==12 else "가상 집계"))
+    return pd.DataFrame(result)
+
+def schedules(history):
+    out=[]
+    for e in history:
+        out.append(dict(일자=e["start"],직원코드=e["id"],구분=e["kind"],상태=e["state"]))
+        if e["end"] and e["kind"] in PERIOD:
+            end=e["end"]+timedelta(days=1) if e["kind"] in ["육아휴직","출산전후휴가"] else e["end"]
+            if e["kind"] in ["육아휴직","출산전후휴가"] and any(x["id"]==e["id"] and x["kind"]=="복직" and e["start"]<x["start"]<=end and x["state"]=="확정" for x in history): continue
+            out.append(dict(일자=end,직원코드=e["id"],구분="복직 예정" if e["kind"] in ["육아휴직","출산전후휴가"] else e["kind"]+" 종료",상태="예정"))
+    return pd.DataFrame(out).sort_values("일자")
+
+st.markdown('''<style>
+.stApp{background:#F5F6FA;color:#344054} [data-testid="stSidebar"]{background:#E9EEF7;min-width:255px}
+[data-testid="stSidebar"] button{justify-content:flex-start;border:0;border-radius:12px;min-height:43px;text-align:left}
+[data-testid="stSidebar"] button[kind="secondary"]{background:transparent;color:#344054}
+[data-testid="stSidebar"] button[kind="primary"]{background:#D4DEEF;color:#344054;font-weight:700}
+[data-testid="stMetric"]{background:white;border:1px solid #E0E3EA;padding:14px;border-radius:12px}
+.block-container{padding-top:2rem;max-width:1650px} h1,h2,h3{color:#344054}
+.hr-calendar{width:100%;table-layout:fixed;border-collapse:collapse;background:white;color:#344054}
+.hr-calendar td{height:92px;vertical-align:top;border:1px solid #DCE2EC;padding:6px;overflow-wrap:anywhere}
+.hr-calendar th{background:#E9EEF7;padding:8px;text-align:center}.event{padding:4px;margin-top:4px;border-radius:5px;font-size:12px}
+</style>''',unsafe_allow_html=True)
+if "source" not in st.session_state:
+    st.session_state.source=synthetic_source(); st.session_state.updated=False; st.session_state.manual=[]; st.session_state.refresh_time=None; st.session_state.page="종합현황"; st.session_state.change_log=None
+
+def nav(name,icon):
+    if st.sidebar.button(name,icon=icon,key="nav_"+name,type="primary" if st.session_state.page==name else "secondary",use_container_width=True):
+        st.session_state.page=name; st.rerun()
+with st.sidebar:
+    st.title("HR Control Tower");st.caption("Workforce Management");st.divider();st.caption("WORKFORCE")
+    for n,i in [("종합현황","dashboard"),("인사관리","badge"),("인사일정","calendar_month"),("사업별 인력","account_tree")]:nav(n,f":material/{i}:")
+    st.divider();st.caption("MANAGEMENT")
+    for n,i in [("급여관리","account_balance_wallet"),("경영평가 계량지표 관리","monitoring"),("AI 분석","auto_awesome")]:nav(n,f":material/{i}:")
+    st.divider();st.caption("SETTINGS")
+    nav("데이터 관리",":material/database:");nav("설정",":material/settings:");st.caption("VERSION 2.0 · PUBLIC DEMO")
+
+st.markdown('<div style="height:4px;background:linear-gradient(90deg,#F7CAC9 50%,#92A8D1 50%);border-radius:5px;margin-bottom:12px"></div>',unsafe_allow_html=True)
+st.info("공개 시연 전용 · 모든 인원·정원·일정은 완전히 새로 만든 가상 데이터입니다. 실제 ERP 및 기관 자료에 연결되지 않습니다.",icon="ℹ️")
+
+def refresh():
+    old=st.session_state.source; new=synthetic_source(True); validate(new)
+    old_history=synthetic_events(st.session_state.updated)+st.session_state.manual
+    new_history=synthetic_events(True)+st.session_state.manual
+    old_s=snapshot(old,old_history,REF); new_s=snapshot(new,new_history,REF)
+    a=old_s.set_index("id"); b=new_s.set_index("id"); common=a.index.intersection(b.index)
+    st.session_state.change_log={"신규":len(b.index.difference(a.index)),"퇴직":len(a.index.difference(b.index)),"상태 변경":int((a.loc[common,"status"]!=b.loc[common,"status"]).sum()),"직급 변경":int((a.loc[common,"grade"]!=b.loc[common,"grade"]).sum())}
+    st.session_state.source=new; st.session_state.updated=True
+    st.session_state.refresh_time=datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
+
+def refresh_panel():
+    if st.button("ERP 데이터 갱신 (모의)",icon=":material/refresh:",key="refresh_"+st.session_state.page):
+        try: refresh(); st.rerun()
+        except ValueError as err: st.error(str(err))
+    st.caption("최종 갱신: "+(st.session_state.refresh_time or "미실행"))
+    if st.session_state.change_log is not None: st.success("가상 명부 검증 및 갱신 · "+" / ".join(f"{k} {v}명" for k,v in st.session_state.change_log.items()))
+
+rows=st.session_state.source; history=synthetic_events(st.session_state.updated)+st.session_state.manual
+current=snapshot(rows,history,REF); monthly=monthly_data(rows,history); page=st.session_state.page
+
+
+def pie(series):
+    fig=go.Figure(go.Pie(labels=series.index.astype(str),values=series.values,hole=.62,marker_colors=PALETTE,sort=False,textinfo="label+percent"))
+    fig.add_annotation(text=str(int(series.sum())),x=.5,y=.5,showarrow=False,font_size=25);fig.update_layout(height=265,margin=dict(l=10,r=10,t=10,b=10),showlegend=False);st.plotly_chart(fig,use_container_width=True)
+
+def bars(series,color=BLUE):
+    fig=go.Figure(go.Bar(y=series.index.astype(str),x=series.values,orientation="h",marker_color=color,text=series.values,textposition="auto"));fig.update_layout(height=240,margin=dict(l=10,r=15,t=5,b=10),yaxis_autorange="reversed",xaxis_title="인원(명)");st.plotly_chart(fig,use_container_width=True)
+
+def evaluation(key):
+    st.subheader("경영평가 정·현원 현황")
+    m=st.selectbox("기준월",list(range(1,13)),index=10,format_func=lambda m:f"2026년 {m}월",key=key)
+    r=monthly.iloc[m-1]; q=r["정원"]; n=r["환산현원"]; gap=r["단순차"]
+    for c,(l,v) in zip(st.columns(4),[("정원",f"{q:.0f}명"),("환산현원",fmt(n)+"명"),("정·현원차",fmt(gap)+"명"),("충원율",fmt(n/q*100)+"%")]):c.metric(l,v)
+    st.caption("월말 기준 가상 인원 · 단순차 = 정원 − 환산현원 · 공식 3-3 누적차와 다름")
+    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=.065,row_heights=[.34,.66])
+    x=monthly["月"].tolist(); gap=monthly["단순차"].tolist()
+    fig.add_trace(go.Scatter(x=x,y=gap,mode="lines+markers+text",name="정·현원차",line=dict(color=NAVY,width=2.7),text=[fmt(v) for v in gap],textposition="top center",hovertemplate="%{x}월 단순차 %{y:.2f}명<extra></extra>"),row=1,col=1)
+    for k,color in [("정원",BLUE),("환산현원",PINK)]:
+        fig.add_trace(go.Bar(x=x,y=monthly[k],name=k,marker_color=color,customdata=monthly["구분"],hovertemplate="%{x}월 %{y:.2f}명 (%{customdata})<extra></extra>"),row=2,col=1)
+    fig.add_hline(y=0,line_color="#A0AEC0",line_dash="dot",row=1,col=1)
+    for row in (1,2):fig.add_vrect(x0=11.5,x1=12.5,fillcolor=PINK,opacity=.18,line_width=0,row=row,col=1)
+    fig.update_yaxes(title_text="차이(명)",tickformat=".2f",row=1,col=1);fig.update_yaxes(title_text="인원(명)",rangemode="tozero",row=2,col=1)
+    fig.update_xaxes(tickmode="array",tickvals=x,ticktext=[f"{v}월" for v in x],range=[.5,12.5],row=2,col=1)
+    fig.update_layout(height=440,barmode="group",margin=dict(l=12,r=12,t=20,b=35),legend=dict(orientation="h",y=-.14),hovermode="x unified",paper_bgcolor="white",plot_bgcolor="white")
+    st.plotly_chart(fig,use_container_width=True,key="chart_"+key);st.caption("12월 음영 = 예정 시나리오 · 월별 값은 소수 둘째 자리 표시, 내부 계산은 반올림 전 값 사용")
+
+
+def history_table(h):
+    staff=pd.DataFrame(rows).set_index("id")
+    result=[]
+    for e in h:
+        d=snapshot(rows,h,e["start"],forecast=True); match=d[d.id==e["id"]]; grade=match.iloc[0]["grade"] if not match.empty else staff.loc[e["id"],"grade"]
+        result.append(dict(월=e["start"].month,적용일=e["start"],직원코드=e["id"],직급=grade,변동구분=e["kind"],변경직급=e["grade"],종료일=e["end"],주당시간=e["hours"],상태=e["state"]))
+    return pd.DataFrame(result).sort_values("적용일")
+
+if page=="종합현황":
+    a,b=st.columns([3,2]);a.title("인력 종합현황");a.caption("Workforce Overview · 2026")
+    with b:refresh_panel()
+    count=current.kind.value_counts().reindex(TYPES,fill_value=0); total=len(current)
+    with st.container(border=True):
+        st.caption("전체 재직인원");st.header(f"{total}명")
+        seg="".join(f'<div style="width:{count[k]/max(total,1)*100}%;height:16px;background:{PALETTE[i]}"></div>' for i,k in enumerate(TYPES));st.markdown('<div style="display:flex;overflow:hidden;border-radius:10px">'+seg+'</div>',unsafe_allow_html=True)
+        for i,(c,k) in enumerate(zip(st.columns(4),TYPES)):
+            c.markdown(f'<span style="color:{PALETTE[i]}">●</span> {k}',unsafe_allow_html=True);c.subheader(f"{count[k]}명");c.caption(f"가상 정원 {QUOTA[k]}명")
+    a,b=st.columns(2)
+    with a:
+        with st.container(border=True):st.subheader("고용형태별 구성");pie(count)
+    with b:
+        with st.container(border=True):st.subheader("현재 근무상태");bars(current.status.value_counts().reindex(["정상근무","육아휴직","출산전후휴가","단축근로"],fill_value=0),PINK)
+    with st.container(border=True):evaluation("home_month")
+    with st.container(border=True):
+        st.subheader("향후 인사 일정");d=schedules(history);st.dataframe(d[d.일자>REF][["일자","구분"]].head(12),hide_index=True,use_container_width=True)
+
+elif page=="인사관리":
+    st.title("인사관리"); k=st.radio("고용형태",["전체"]+TYPES,horizontal=True);scope=current if k=="전체" else current[current.kind==k];ids=set(scope.id)
+    for c,(label,v) in zip(st.columns(3),[("재직인원",f"{len(scope)}명"),("평균연령",f"{scope.age.mean():.1f}세"),("평균근속",f"{scope.tenure.mean():.1f}년")]):c.metric(label,v)
+    a,b=st.columns(2)
+    with a:st.subheader("고용형태별 구성");pie(scope.kind.value_counts());st.subheader("연령대별 구성");bars(pd.cut(scope.age,[0,29,39,49,59,100],labels=["20대 이하","30대","40대","50대","60대 이상"]).value_counts(sort=False),PINK)
+    with b:st.subheader("직급별 구성");bars(scope.grade.value_counts());st.subheader("근속연수별 구성");bars(pd.cut(scope.tenure,[0,1,3,5,10,100],right=False,labels=["1년 미만","1~3년","3~5년","5~10년","10년 이상"]).value_counts(sort=False),PURPLE)
+    st.subheader("주요 인사제도 운영현황")
+    groups=[("육아휴직",["육아휴직"]),("육아기 근로시간 단축",[SHORT[0]]),("모성보호",MAT),("임금피크제",["임금피크제"])]
+    for c,(name,kinds) in zip(st.columns(4),groups):c.metric(name,f"{len({e['id'] for e in history if e['id'] in ids and e['kind'] in kinds and active(e,REF,history)})}명")
+    for tab,(name,kinds) in zip(st.tabs([x[0] for x in groups]),groups):
+        with tab:
+            table=history_table(history);table=table[table.직원코드.isin(ids)&table.변동구분.isin(kinds)];st.dataframe(table,hide_index=True,use_container_width=True)
+            if name=="임금피크제":st.caption("등록된 일정만 표시 · 실제 기관별 임금피크제 규정 미연계")
+    st.subheader("2026년 인사관리 실적")
+    event_rows=[dict(구분=e["kind"],고용형태=next(r["kind"] for r in rows if r["id"]==e["id"])) for e in history if e["start"].year==2026 and e["start"]<=REF and e["state"]=="확정" and (k=="전체" or next(r["kind"] for r in rows if r["id"]==e["id"])==k)]
+    if event_rows:
+        t=pd.crosstab(pd.DataFrame(event_rows).구분,pd.DataFrame(event_rows).고용형태).reindex(columns=TYPES,fill_value=0);t["합계"]=t.sum(axis=1);st.dataframe(t,use_container_width=True)
+    st.caption("발령 건수 · 서로 다른 제도 이용자는 중복 가능")
+    st.divider();st.subheader("인사변동 직접 등록 (가상 직원 전용)");kind=st.selectbox("변동구분",KINDS)
+    with st.form("register"):
+        a,b=st.columns(2);emp=a.selectbox("가상 직원코드",[r["id"] for r in rows]);start=b.date_input("적용일",REF);end=st.date_input("종료일",REF+timedelta(days=30)) if kind in PERIOD else None;grade=st.selectbox("변경 직급",GRADES) if kind=="승진" else "";hours=st.number_input("주당 근로시간",min_value=1,max_value=40,value=30) if kind in SHORT else None;state=st.radio("상태",["확정","예정"],horizontal=True)
+        if st.form_submit_button("등록"):
+            if end and end<start:st.error("종료일이 시작일보다 빠릅니다.")
+            elif any(e["id"]==emp and e["kind"]==kind and e["start"]==start for e in history):st.error("동일 발령 중복")
+            elif kind=="복직" and not any(e["id"]==emp and e["kind"] in ["육아휴직","출산전후휴가"] and e["start"]<start and active(e,start-timedelta(days=1),history) for e in history):st.error("연결 가능한 휴직 이력이 없습니다.")
+            else:st.session_state.manual.append(ev(emp,kind,start,end,grade,hours,state));st.rerun()
+    st.dataframe(history_table(history),hide_index=True,use_container_width=True);st.caption("입력은 현재 세션에만 저장되며 실제 ERP에 기록되지 않습니다.")
+
+elif page=="인사일정":
+    st.title("인사일정")
+    st.caption("HR Calendar · 인사변동 연계 · 가상 데이터")
+    # 기존 인사관리 이력과 명부를 이용해 달력용 일정을 구성합니다.
+    d=schedules(history).copy()
+    roster_events=[]
+    existing=set(zip(d["일자"],d["직원코드"],d["구분"]))
+    for r in rows:
+        for dt,label in [(r["hire"],"신규임용"),(r["exit"],"퇴직")]:
+            if dt and (dt,r["id"],label) not in existing:
+                roster_events.append(dict(일자=dt,직원코드=r["id"],구분=label,상태="확정" if dt<=REF else "예정"))
+    if roster_events:
+        d=pd.concat([d,pd.DataFrame(roster_events)],ignore_index=True)
+    d=d.sort_values(["일자","구분","직원코드"]).drop_duplicates(["일자","직원코드","구분","상태"])
+    staff=pd.DataFrame(rows).set_index("id")
+    d["고용형태"]=d["직원코드"].map(staff["kind"])
+    def cal_group(label):
+        if "복직" in label:return "복직"
+        if "종료" in label and label!="계약종료":return "제도 종료"
+        if label=="육아휴직":return "육아휴직"
+        if label in SHORT:return "단축근로"
+        if label in MAT:return "모성보호"
+        if label=="임금피크제":return "임금피크제"
+        if label=="승진":return "승진"
+        if label=="신규임용":return "신규임용"
+        if label in ["퇴직","계약종료"]:return "퇴직·계약종료"
+        return "기타"
+    colors={"육아휴직":"#F7CAC9","복직":"#C5D8CE","단축근로":"#D8E4F7","모성보호":"#FBE3EA","임금피크제":"#F3DFC0","승진":"#92A8D1","신규임용":"#DDEBE2","퇴직·계약종료":"#D8CFE8","제도 종료":"#E3E8EF","기타":"#E8EAF0"}
+    d["분류"]=d["구분"].map(cal_group)
+    st.markdown("""<style>
+    .st-key-hr_calendar_grid [data-testid="stVerticalBlockBorderWrapper"] {background:white;border-color:#DFE5EF;border-radius:10px;}
+    .st-key-hr_calendar_grid [data-testid="stButton"] button{min-height:34px;border-radius:7px;white-space:nowrap;padding:3px 5px;font-size:13px;}
+    .st-key-hr_calendar_grid [data-testid="stButton"] button[kind="primary"]{background:#536D9B;color:white;border-color:#536D9B;}
+    .hr-day-chip{font-size:11px;line-height:1.35;border-radius:5px;margin:3px 0;padding:4px 5px;color:#344054;overflow-wrap:anywhere;}
+    </style>""",unsafe_allow_html=True)
+    if "hr_cal_year" not in st.session_state:
+        st.session_state.hr_cal_year=2026
+        st.session_state.hr_cal_month=12
+        st.session_state.hr_cal_day=date(2026,12,5)
+    years=list(range(min(2026,min(t.year for t in d["일자"])),max(2031,max(t.year for t in d["일자"]))+1))
+    def shift_month(step):
+        idx=st.session_state.hr_cal_year*12+st.session_state.hr_cal_month-1+step
+        y,m=divmod(idx,12)
+        if y in years:
+            st.session_state.hr_cal_year=y;st.session_state.hr_cal_month=m+1
+            st.session_state.hr_cal_day=date(y,m+1,1)
+    def jump_ref():
+        st.session_state.hr_cal_year=REF.year;st.session_state.hr_cal_month=REF.month;st.session_state.hr_cal_day=REF
+    def select_day(dt):
+        st.session_state.hr_cal_day=dt
+    a,b,c,e,f=st.columns([1,1.4,1.3,1,1.2])
+    a.button("◀ 이전",on_click=shift_month,args=(-1,),use_container_width=True,disabled=(st.session_state.hr_cal_year==years[0] and st.session_state.hr_cal_month==1))
+    y=b.selectbox("연도",years,key="hr_cal_year")
+    m=c.selectbox("월",list(range(1,13)),format_func=lambda n:f"{n}월",key="hr_cal_month")
+    e.button("다음 ▶",on_click=shift_month,args=(1,),use_container_width=True,disabled=(y==years[-1] and m==12))
+    f.button("기준일",on_click=jump_ref,use_container_width=True,help="시연 기준일 2026-11-30")
+    selected=st.session_state.hr_cal_day
+    if (selected.year,selected.month)!=(y,m):
+        selected=date(y,m,1);st.session_state.hr_cal_day=selected
+    a,b=st.columns([1,2])
+    employment=a.selectbox("고용형태",["전체"]+TYPES,key="cal_employment")
+    kinds=b.multiselect("일정 유형 (미선택: 전체)",list(colors),key="cal_kinds")
+    filtered=d.copy()
+    if employment!="전체":filtered=filtered[filtered["고용형태"]==employment]
+    if kinds:filtered=filtered[filtered["분류"].isin(kinds)]
+    annual=filtered[filtered["일자"].map(lambda t:t.year==y)]
+    month=annual[annual["일자"].map(lambda t:t.month==m)]
+    for col,(label,value) in zip(st.columns(4),[("월간 전체 일정",len(month)),("확정 일정",int((month["상태"]=="확정").sum())),("예정 일정",int((month["상태"]=="예정").sum())),("복직 일정",int((month["분류"]=="복직").sum()))]):
+        col.metric(label,f"{value}건")
+    st.subheader(f"{y}년 {m}월")
+    st.caption("날짜 버튼을 클릭하면 아래에서 해당 일자의 모든 일정을 확인할 수 있습니다.")
+    with st.container(key="hr_calendar_grid"):
+        for col,day_name in zip(st.columns(7),["월","화","수","목","금","토","일"]):
+            color="#536D9B" if day_name=="토" else "#A64949" if day_name=="일" else "#344054"
+            col.markdown(f'<div style="text-align:center;color:{color};font-weight:650;padding:6px">{day_name}</div>',unsafe_allow_html=True)
+        for week in calendar.Calendar(firstweekday=0).monthdayscalendar(y,m):
+            for col,day in zip(st.columns(7,gap="small"),week):
+                with col:
+                    with st.container(border=True):
+                        if day==0:
+                            st.markdown('<div style="height:101px;background:#F5F6FA;border-radius:6px"></div>',unsafe_allow_html=True)
+                            continue
+                        dt=date(y,m,day)
+                        day_rows=month[month["일자"]==dt]
+                        count=len(day_rows)
+                        label=f"{day}일"+(f" · {count}건" if count else "")
+                        st.button(label,key=f"hr_cal_day_{dt.isoformat()}",type="primary" if dt==selected else "secondary",on_click=select_day,args=(dt,),use_container_width=True)
+                        grouped=day_rows.groupby("구분",sort=False).size()
+                        chips=[]
+                        for name,n in grouped.head(3).items():
+                            color=colors[cal_group(name)]
+                            chips.append(f'<div class="hr-day-chip" style="background:{color}">{escape(str(name))} {n}건</div>')
+                        if len(grouped)>3:chips.append(f'<small>외 {len(grouped)-3}개 유형</small>')
+                        st.markdown('<div style="min-height:65px">'+''.join(chips)+'</div>',unsafe_allow_html=True)
+    st.markdown(' '.join(f'<span style="display:inline-block;margin:3px;padding:4px 8px;border-radius:5px;background:{color};font-size:12px;color:#344054">{escape(k)}</span>' for k,color in colors.items()),unsafe_allow_html=True)
+    st.divider()
+    st.subheader(f"{selected.strftime('%Y.%m.%d')} 상세 일정")
+    day_rows=month[month["일자"]==selected]
+    if day_rows.empty:st.info("선택한 날짜에 등록된 일정이 없습니다.")
+    else:st.dataframe(day_rows[["직원코드","고용형태","구분","상태"]],hide_index=True,use_container_width=True)
+    with st.expander(f"{m}월 전체 인사일정 · {len(month)}건",expanded=True):
+        st.dataframe(month[["일자","직원코드","고용형태","구분","상태"]],hide_index=True,use_container_width=True)
+    with st.expander(f"{y}년 연간 일정 한눈에 보기"):
+        monthly_counts=annual.groupby(annual["일자"].map(lambda t:t.month)).size().reindex(range(1,13),fill_value=0)
+        fig=go.Figure(go.Bar(x=[f"{i}월" for i in monthly_counts.index],y=monthly_counts.values,marker_color=BLUE,text=monthly_counts.values,textposition="outside"))
+        fig.update_layout(height=240,margin=dict(l=10,r=10,t=15,b=10),yaxis_title="일정(건)",yaxis_rangemode="tozero")
+        st.plotly_chart(fig,use_container_width=True)
+    st.caption("인사관리 등록 및 모의 ERP 갱신과 연계됩니다. 종료일에서 계산한 복직은 예정이며 실제 복직 발령과 구분합니다. 공휴일은 별도로 반영하지 않았습니다.")
+
+elif page=="경영평가 계량지표 관리":
+    st.title(page)
+    with st.container(border=True):evaluation("eval_month")
+    st.subheader("당해연도 인사변동 내역"); t=history_table(history);t=t[t.적용일.map(lambda d:d.year==2026)];a,b,c=st.columns(3);m=a.selectbox("월",["전체"]+list(range(1,13)));g=b.selectbox("직급",["전체"]+sorted(t.직급.unique().tolist()));k=c.selectbox("변동구분",["전체"]+sorted(t.변동구분.unique().tolist()));
+    if m!="전체":t=t[t.월==m]
+    if g!="전체":t=t[t.직급==g]
+    if k!="전체":t=t[t.변동구분==k]
+    st.dataframe(t,hide_index=True,use_container_width=True)
+    a,b=st.tabs(["3-2 평균인원 참고", "3-3 누적차 참고"])
+    with a:
+        st.caption("가상 월말 현원 예시 · 2025 교육자료의 연간 평균은 소수 둘째 자리에서 반올림(첫째 자리까지). 2026 적용기준 미확정.")
+        vals=[]
+        for g in GRADES:
+            values=[]
+            for m in range(1,13):
+                d=snapshot(rows,history,date(2026,m,calendar.monthrange(2026,m)[1]),m==12);values.append(float(d[(d.kind=="정규직")&(d.grade==g)].fte.sum()))
+            vals.append({"직급":g,**{f"{i+1}월":fmt(v) for i,v in enumerate(values)},"연간 평균(예정 포함)":str((sum(Decimal(str(v)) for v in values)/Decimal(12)).quantize(Decimal("0.1"),rounding=ROUND_HALF_UP))})
+        st.dataframe(pd.DataFrame(vals),hide_index=True,use_container_width=True)
+    with b:
+        st.info("공식 3-3 누적차는 상위 직급부터 누적 정원 − 누적 현원 + 누적 인정복직자입니다. 이 공개판은 인정복직 여부·직급별 정원 및 근속승진 기준을 확보하지 않아 공식 지표를 산출하지 않습니다.")
+        st.dataframe(monthly.assign(환산현원=monthly.환산현원.map(fmt),단순차=monthly.단순차.map(fmt)).rename(columns={"月":"월"}),hide_index=True,use_container_width=True)
+
+elif page=="사업별 인력":
+    st.title(page); quotas={"사업 A":18,"사업 B":12,"사업 C":10}; t=current[current.kind=="기간제"].business.value_counts();st.dataframe(pd.DataFrame([{"사업":k,"가상 예산정원":v,"현원":int(t.get(k,0)),"차이":v-int(t.get(k,0))} for k,v in quotas.items()]),hide_index=True,use_container_width=True)
+elif page=="급여관리":
+    st.title(page);st.info("급여대장과 총인건비 산식은 후속 개발 범위입니다. 실제 급여 자료를 사용하지 않습니다.")
+elif page=="AI 분석":
+    st.title(page);st.info("AI 분석 및 보고서 자동화는 후속 개발 범위입니다. 이 공개판은 AI 또는 ERP 서버에 접속하지 않습니다.")
+elif page=="데이터 관리":
+    st.title(page);refresh_panel();st.subheader("가상 명부 검증");validate(rows);st.success("가상 직원코드 중복 및 기본 형식 검사 통과");st.caption("공개판에서는 실제 인사자료 업로드를 지원하지 않습니다.");st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+else:
+    st.title("설정");st.dataframe(pd.DataFrame({"고용형태":TYPES,"가상 정원":[QUOTA[k] for k in TYPES]}),hide_index=True);st.caption("기준일: 2026-11-30 · 실제 기관 규정 미연계 · 화면 및 계산 시연용")
+    if st.button("가상 시연 초기화"):
+        for k in ["source","updated","manual","refresh_time","change_log","page"]:st.session_state.pop(k,None)
+        st.rerun()
+
+st.divider();st.caption("HR Control Tower 2.0 | PUBLIC DEMO | 완전 합성 데이터 | 실제 업무 사용 및 공식 경영평가 산출 금지")
